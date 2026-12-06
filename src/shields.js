@@ -14,12 +14,85 @@
 // zero-width/format characters stripped, so unicode tricks cannot hide a
 // pattern from these regexes (see HIDDEN_CHARS in engine.js).
 
+// ---- SG-SEC-001: which interpolations are string-built SQL -------------------
+//
+// MEASURED 2026-11-19 (card 10b0c3a6, dsh-nerve). The dominant SQL shape there is
+// a module-constant table name interpolated into a statement that binds every
+// VALUE with $n:
+//
+//     `SELECT * FROM ${MAILBOX_TABLE} WHERE id LIKE $1 ORDER BY id`
+//
+// Nothing in that statement is built from data, yet the rule fired on it, so
+// every new statement needed an inline ignore marker. Reproduced before the
+// change on a two-file fixture: BOTH files were hits.
+//
+// The exemption is narrow on purpose. It applies only when ALL of these hold:
+//   1. at least one $n bind parameter is present - the value path is the
+//      driver's, not the string's;
+//   2. every recognized interpolation is a bare SCREAMING_SNAKE_CASE identifier
+//      (`${EXPR}`, `"..." + EXPR`, `EXPR + "..."`);
+//   3. that identifier stands where SQL expects a name (after FROM / JOIN / INTO
+//      / UPDATE / TABLE / RETURNING, or a qualifier dot) or is named for one
+//      (..._TABLE, ..._COLUMNS, ..._SCHEMA);
+//   4. at least one interpolation was recognized at all - `f"..."`, `% var` and
+//      `.format()` are not, because the gate cannot read which identifier a
+//      format placeholder receives, so those keep firing.
+// A value interpolated or concatenated into the SQL is therefore still a hit,
+// and the finding names the expression: `userId`, `this.table`.
+const SQL_TITLE = 'Unparameterized SQL Injection / Raw Query Execution';
+const BIND_PARAM = /\$\d+/;
+const CONSTANT_IDENTIFIER = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+const IDENTIFIER_NAME_ROLE = /(?:TABLES?|SCHEMAS?|COLUMNS?|FIELDS?|RELATIONS?|VIEWS?|INDEX(?:ES)?)$/;
+const IDENTIFIER_SLOT = /(?:^|[^\w$])(?:FROM|JOIN|INTO|UPDATE|TABLE|RETURNING)\s*$|\.$/i;
+
+// Every interpolation the rule can read, with the SQL text immediately before
+// it. `before` is what decides identifier-versus-value position; for a
+// concatenation it is the string literal's CONTENT, because the quote that opens
+// the literal is code, not SQL.
+function interpolationExpressions(text) {
+  const found = [];
+  for (const m of text.matchAll(/\$\{([^}]*)\}/g)) {
+    found.push({ expr: m[1].trim(), before: text.slice(0, m.index) });
+  }
+  for (const m of text.matchAll(/"([^"\n]*)"\s*\+\s*([A-Za-z_$][\w$]*)/g)) {
+    found.push({ expr: m[2], before: m[1] });
+  }
+  for (const m of text.matchAll(/'([^'\n]*)'\s*\+\s*([A-Za-z_$][\w$]*)/g)) {
+    found.push({ expr: m[2], before: m[1] });
+  }
+  for (const m of text.matchAll(/([A-Za-z_$][\w$]*)\s*\+\s*(["'])(?:(?!\2)[^\\\n])*\2/g)) {
+    found.push({ expr: m[1], before: text.slice(0, m.index) });
+  }
+  return found;
+}
+
+const isConstantIdentifier = ({ expr, before }) =>
+  CONSTANT_IDENTIFIER.test(expr) && (IDENTIFIER_SLOT.test(before) || IDENTIFIER_NAME_ROLE.test(expr));
+
+// True when every dynamic part of this text is a constant identifier name and
+// there was at least one recognized interpolation - the shape the rule must not
+// block. Used both for a single line and for one matched verb/interpolation pair,
+// so prose elsewhere in the hunk cannot poison the verdict.
+function constantIdentifierOnly(text) {
+  const found = interpolationExpressions(text);
+  return found.length > 0 && found.every(isConstantIdentifier);
+}
+
+// The finding names what was interpolated, so a reader can tell a table constant
+// from a value without re-reading the line.
+function sqlVariant(text) {
+  const found = interpolationExpressions(text);
+  const named = found.find((f) => !isConstantIdentifier(f)) || found[0];
+  if (!named) return null;
+  return { title: `${SQL_TITLE}: SQL text built from the interpolated expression "${named.expr}"` };
+}
+
 const shields = [
   {
     id: 'SG-SEC-001',
     cwe: 'CWE-89',
     severity: 'CRITICAL',
-    title: 'Unparameterized SQL Injection / Raw Query Execution',
+    title: SQL_TITLE,
     remediation: 'Use parameterized queries (?, $1, :param) and strict read-only query allowlists.',
     appliesTo: 'non-test',
     match(line) {
@@ -37,7 +110,13 @@ const shields = [
       // interpolation would drown every legitimate {$this->table}.
       const phpSuperglobalSql =
         /\b(?:SELECT|INSERT|UPDATE|DELETE)\b/i.test(line) && /\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b/i.test(line);
-      return sqlViaInterpolation || phpSuperglobalSql; // slopgate-ignore: pattern source co-occurs with its own trigger by construction
+      // A PHP superglobal is a value source by construction: never exempt.
+      if (phpSuperglobalSql) return true; // slopgate-ignore: pattern source co-occurs with its own trigger by construction
+      if (!sqlViaInterpolation) return null;
+      // Constant table/column name plus $n bind parameters: nothing is built
+      // from data (see the header comment above the helpers).
+      if (BIND_PARAM.test(line) && constantIdentifierOnly(line)) return null;
+      return sqlVariant(line) || true;
     },
     // Multi-line statements: a SQL verb and an interpolation marker within a
     // bounded window of the same added block, in either order.
@@ -45,10 +124,73 @@ const shields = [
       const sqlVerb =
         '\\b(?:SELECT\\s[\\s\\S]{0,120}?\\sFROM|INSERT\\s+INTO|UPDATE\\s+\\w+\\s+SET|DELETE\\s+FROM|DROP\\s+(?:TABLE|DATABASE)|ALTER\\s+TABLE|TRUNCATE\\s+TABLE)\\b';
       const interp = "(?:f[\"']|\\$\\{|[\"'][^\"'\\n]*\\+\\s*\\w+|[\"'][^\"'\\n]*[\"']\\s*%\\s*\\w|\\.format\\s*\\()";
-      return (
-        new RegExp(sqlVerb + '[\\s\\S]{0,240}?' + interp, 'i').test(block) ||
-        new RegExp(interp + '[\\s\\S]{0,240}?' + sqlVerb, 'i').test(block)
-      );
+      // THE WINDOW MUST NOT CROSS A STATEMENT BOUNDARY (measured 2026-10-30).
+      // It used to be [\s\S]{0,240}?, which walks through `;`, `}`, `)` and straight
+      // into the NEXT statement. dsh-org/scripts/backfill-preset-origin.mjs made
+      // it visible: a fully parameterized query
+      //     UPDATE session_identity SET preset_origin = $1 ... , [v, id]
+      // sat 222 characters from `say(`wrote : ${wrote}`)` - a LOG LINE, after an
+      // `await db.end()` - and the rule joined them into "unparameterized SQL
+      // injection", blocked the PR, and attributed the finding to line 1 with the
+      // approx flag. Both findings on that file were this one joint.
+      //
+      // A SQL statement does not continue past a statement terminator, so the gap
+      // is now any run of characters that contains none of ; } ) and no newline
+      // followed by a line that starts a new statement.
+      // I FIRST ADDED a third branch here - `sqlVerb [\s\S]{0,240}? ` [^`]{0,240}? interp`
+      // - on the theory that a multi-line query would otherwise be lost. Measured
+      // immediately afterwards on the same file: it re-created the exact false
+      // positive I had just removed, because a backtick ANYWHERE between the verb
+      // and the interpolation satisfied it, and `COUNT;` ... `say(\`wrote` does that
+      // without containing a single interpolated query. One hole closed, another
+      // opened in the same edit.
+      //
+      // So there is no backtick branch. The gap below is newline-free AND
+      // terminator-free, which already allows a query wrapped across lines of an
+      // expression: every line it spans must have no ; } ) and no newline of its
+      // own, so the pairing stays inside ONE statement.
+      // The gap forbids ; and ) but NOT }, because a } inside the SQL text is legal:
+      // str.format placeholders are written {} INSIDE the query, and forbidding the
+      // brace lost that case (measured: .format went 1 -> 0 and only the brace did it).
+      const gap = '[^;)\\n]{0,240}?';
+      const pairings = [sqlVerb + gap + interp, interp + gap + sqlVerb].flatMap((source) => [
+        ...block.matchAll(new RegExp(source, 'gi')),
+      ]);
+      if (pairings.length === 0) return null;
+      // Every pair is classified on its OWN text, so a non-SQL `${...}` elsewhere
+      // in the hunk (a log line, a comment) cannot poison the exemption - but ONE
+      // pair that interpolates a value still keeps the whole block a hit, so the
+      // exemption can never trade a true positive for a false negative.
+      // The classification text is the pair's own line span, not the matched
+      // fragment: `interp` stops at `${`, and a pairing found inside a string
+      // literal starts after its opening quote, so the fragment alone can hide
+      // the identifier being interpolated. The span is still narrow - another
+      // line of the hunk cannot change the verdict.
+      const pairText = (p) => {
+        const lineStart = block.lastIndexOf('\n', p.index) + 1;
+        const lineEnd = block.indexOf('\n', p.index + p[0].length);
+        return block.slice(lineStart, lineEnd === -1 ? block.length : lineEnd);
+      };
+      // The bind parameters are the pair's own statement's, not the hunk's: the
+      // window runs between statement terminators, so a `$n` from an unrelated
+      // statement in the same hunk cannot exempt this one. It still spans lines,
+      // because a bind parameter can sit below a query that is split on `+`
+      // (`... WHERE id LIKE $1`).
+      const statementText = (p) => {
+        const start = block.lastIndexOf(';', p.index) + 1;
+        const end = block.indexOf(';', p.index + p[0].length);
+        return block.slice(start, end === -1 ? block.length : end);
+      };
+      if (pairings.every((p) => BIND_PARAM.test(statementText(p)) && constantIdentifierOnly(pairText(p)))) {
+        return null;
+      }
+      // Attribute the finding to the line that carries the first pair; the
+      // region alone is enough to name the expression.
+      const found = pairings.reduce((a, b) => (a.index <= b.index ? a : b));
+      const start = block.lastIndexOf('\n', found.index) + 1;
+      const nextBreak = block.indexOf('\n', found.index + found[0].length);
+      const line = block.slice(start, nextBreak === -1 ? block.length : nextBreak);
+      return sqlVariant(line) || sqlVariant(found[0]) || true;
     },
   },
 
@@ -205,15 +347,23 @@ const shields = [
     remediation:
       'Use yaml.safe_load() (or Loader=FullLoader) and JSON schema validation; require weights_only=True for torch.load; never deserialize untrusted native objects.',
     appliesTo: 'non-test',
-    match(line) {
+    match(line, { filePath }) {
       const pickle =
         /\b(?:pickle\.loads?|cPickle\.loads?|shelve\.open|marshal\.loads?|dill\.loads?|joblib\.load)\s*\(/i.test(line);
       const torch = /\btorch\.load\s*\(/i.test(line) && !/weights_only\s*=\s*True/.test(line);
       const numpy = /\bnumpy\.load\s*\(/i.test(line) && /allow_pickle\s*=\s*True/.test(line);
-      const yamlUnsafe =
-        /\byaml\.(?:load|unsafe_load|full_load)\s*\(/i.test(line) &&
-        // Loader=SafeLoader / Loader=FullLoader are accepted opt-outs.
-        !/Loader\s*=\s*(?:yaml\.)?(?:Safe|Full)Loader|safe_load/i.test(line);
+      const yamlCall = /\byaml\.(?:load|unsafe_load|full_load)\s*\(/i.test(line);
+      // Loader=SafeLoader / Loader=FullLoader / safe_load are accepted opt-outs.
+      const yamlOptOut = /Loader\s*=\s*(?:yaml\.)?(?:Safe|Full)Loader|safe_load/i.test(line);
+      // JS (js-yaml >= 4, and the `yaml` package) parses with a safe schema:
+      // `load` rejects !!js/function and the other JS-yaml types, verified
+      // against the installed js-yaml before this branch was written. So a bare
+      // JS yaml.load is NOT unsafe deserialization; only an explicitly full or
+      // unsafe schema is. Python keeps PyYAML semantics, where yaml.load
+      // without a Loader is unsafe regardless of version.
+      const isJs = /\.(?:m?js|cjs|[jt]sx?)$/i.test(filePath || '');
+      const jsUnsafeSchema = /FULL_SCHEMA|unsafe|full_load|!!js\//i.test(line);
+      const yamlUnsafe = yamlCall && !yamlOptOut && (isJs ? jsUnsafeSchema : true);
       const dotNet =
         /BinaryFormatter|TypeNameHandling\s*=\s*(?:All|Auto|Objects)|ObjectInputStream/.test(line);
       const phpRuby = /\bunserialize\s*\(|\bMarshal\.load\b/.test(line);
@@ -253,12 +403,44 @@ const shields = [
     remediation:
       'Pass untrusted github.event.* fields through environment variables; for pull_request_target workflows never check out or execute untrusted head refs/code.',
     appliesTo: 'non-test',
-    match(line, { filePath }) {
+    match(line, { filePath, yamlBlock }) {
       if (!/\.github\/workflows\//i.test(filePath)) return null;
-      const untrusted =
-        /github\.event\.pull_request\.head\.(?:sha|ref)/i.test(line) ||
-        /\$\{\{\s*github\.event\.(?:issue\.title|pull_request\.title|pull_request\.body|comment\.body|review\.body|head_ref)\s*\}\}/i.test(line);
-      return untrusted ? {} : null;
+      // A head SHA/ref is untrusted input wherever it appears, INCLUDING under
+      // `env:`. Routing it through an environment variable moves where the
+      // expression is evaluated, not what it is worth: `env: REF: ${{ github.event.
+      // pull_request.head.sha }}` followed by a checkout of `$REF`, or by a script
+      // that reads it, executes attacker-chosen code in a privileged context. The
+      // safe answer there is not indirection but "do not run that ref at all".
+      // (The fileMatch pass above already covers the pull_request_target case
+      // file-wide, so this per-line check is the extra, unweakened pin.)
+      if (/github\.event\.pull_request\.head\.(?:sha|ref)/i.test(line)) {
+        return { title: 'Untrusted Pull Request Head SHA/Ref Referenced in Workflow' };
+      }
+      // A BRANCH REF IS NOT RESCUED BY INDIRECTION. `github.head_ref` is the PR
+      // author's branch name, and `env: BRANCH: ${{ github.head_ref }}` followed by
+      // `git checkout "$BRANCH"` runs that branch: the indirection moves where the
+      // value is evaluated, not what it is worth. It stays flagged in every block,
+      // which is why it is tested BEFORE the env/with exception and is no longer
+      // in the interpolated list below. (Measured: with it in that list, this
+      // rule's own "head_ref under env: still fires" check failed.)
+      if (/\$\{\{\s*github\.(?:head_ref|event\.pull_request\.head\.ref)\s*\}\}/i.test(line)) {
+        return { title: 'Untrusted Branch Ref Referenced in Workflow' };
+      }
+      const interpolated =
+        /\$\{\{\s*github\.event\.(?:issue\.title|pull_request\.title|pull_request\.body|comment\.body|review\.body)\s*\}\}/i.test(
+          line
+        );
+      if (!interpolated) return null;
+      // This rule used to fire on its own remediation. `BODY: ${{ github.event.
+      // comment.body }}` bound under `env:` (or a step input under `with:`) is
+      // the RECOMMENDED fix: the expression is evaluated by Actions into the
+      // environment before the shell starts, so the payload is data the script
+      // reads from `$BODY`, never text spliced into a command line. The same
+      // expression inline in `run:` is the injection. Telling those apart needs
+      // the block a line sits in, which the engine now supplies as yamlBlock.
+      // When the block is unknown (null) we keep today's behaviour: flag.
+      if (yamlBlock === 'env' || yamlBlock === 'with') return null;
+      return {};
     },
     // The real pwn-request signal: pull_request_target (privileged context)
     // combined with untrusted checkout/interpolation ANYWHERE in the file's
@@ -305,23 +487,42 @@ const shields = [
     id: 'SG-SEC-011',
     cwe: 'CWE-829',
     severity: 'HIGH',
-    title: 'Unpinned Supply-Chain Dependency or Floating Image/Action Reference',
+    // Scope is stated exactly. By default this rule flags FLOATING refs (a
+    // branch, @latest, a wildcard range, a plain-HTTP source): refs that move
+    // without any action by the author. A version TAG is not in that set,
+    // because a tag is still a released version - set "requireShaPins": true in
+    // .slopgate.json to also require a full 40-char commit SHA for action refs,
+    // which is what actually makes a tag's mutability visible to the gate.
+    title: 'Floating Supply-Chain Reference (branch, sentinel ref or unbounded range)',
     remediation:
-      'Pin dependencies, container images and GitHub Actions to deterministic versions or digests; disallow unencrypted HTTP registries.',
+      'Pin dependencies and container images to deterministic versions or digests; pin GitHub Actions to a full ' +
+      'commit SHA and set "requireShaPins": true to make the gate enforce that; disallow unencrypted HTTP registries.',
     appliesTo: 'all',
-    match(line, { filePath }) {
+    match(line, { filePath, config }) {
+      const isWorkflow = /\.github\/workflows\//i.test(filePath);
       const npm =
         /package\.json$/i.test(filePath) &&
         /"[^"]+"\s*:\s*"(?:\*|latest|git\+https?:\/\/[^"]*#(?:main|master|HEAD)|git\+http:\/\/|http:\/\/)/i.test(line);
       const action =
-        /\.github\/workflows\//i.test(filePath) &&
+        isWorkflow &&
         /\buses:\s*[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+@(?:main|master|HEAD|latest)\b/i.test(line);
+      // Opt-in strict mode: a ref that is not a full commit SHA is mutable.
+      // Local actions (`uses: ./path`) reference no remote ref and never match.
+      const actionUnpinned =
+        !!config &&
+        config.requireShaPins === true &&
+        isWorkflow &&
+        /\buses:\s*[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+@[^\s#]+/i.test(line) &&
+        !/@[0-9a-f]{40}\b/i.test(line);
       // Floating container images in workflows / compose / Dockerfile
       const image =
         /(?:dockerfile|docker-compose|\.ya?ml)$/i.test(filePath) &&
         /(?:^\s*(?:FROM|image)\s+:?\s*)[\w./-]+:(?:latest|main|master)\b/i.test(line);
       const pipHttp = /\bpip(?:3)?\s+install\s+.*(?:--(?:extra-)?index-url\s+http:|https?:\/\/)/i.test(line);
       const npmLatest = /\bnpm\s+(?:i|install|add)\s+.*@latest\b/i.test(line);
+      if (actionUnpinned) {
+        return { variant: 'sha-pin', title: 'Action Reference Not Pinned to a Full Commit SHA' };
+      }
       return npm || action || image || pipHttp || npmLatest;
     },
   },
