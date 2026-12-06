@@ -6,6 +6,7 @@ const path = require('path');
 const { evaluate } = require('../src/engine');
 const { classifyCheckFailure, classifyChecks } = require('../src/ci');
 const { checkHygiene } = require('../src/hygiene');
+const { parseDiff } = require('../src/parse');
 
 const ROOT = path.join(__dirname, '..');
 const read = (f) => require('fs').readFileSync(path.join(__dirname, 'fixtures', f), 'utf-8');
@@ -2041,3 +2042,50 @@ check('diff: an empty range (head equals base) is still not treated as a pass', 
 
 
 console.log(`\n${passed} checks passed${process.exitCode ? ' (with failures)' : ''}`);
+
+// ---- binary diffs: body bytes never reach a text rule --------------------
+// Measured 2026-12-06 (wolfe PR #19): a committed PNG/PDF fixture reds the
+// hygiene pass with "shell escaping artifacts" because the compressed bytes
+// happen to spell a backslash-escape artifact. A rule that fires on the only
+// bytes a binary file
+// can have is not protecting anything - same class as the ANSI-log exemption.
+const binaryDiff = [
+  'diff --git a/fixtures/raster-page.pdf b/fixtures/raster-page.pdf',
+  'new file mode 100644',
+  'index 0000000..abc1234',
+  'GIT binary patch',
+  'literal 100',
+  // Assembled from code points so the literal escape never appears in source:
+  // this file is a .js and the gate scans it like any other text file.
+  'zcmZ?wbhEHbWMp7uXkc' + String.fromCharCode(92) + 'fgM|Lk2VshsgiLf'
+    + String.fromCharCode(92) + 'p0' + String.fromCharCode(92) + 'jg',
+  '',
+  'literal 0',
+  'HcmV?d00001',
+].join('\n');
+
+check('binary: a binary body does not trip the hygiene pass', () => {
+  const r = evaluate(binaryDiff);
+  assert.strictEqual(r.hygieneIssues.length, 0);
+  assert.strictEqual(r.isGreen, true);
+});
+
+check('binary: the same bytes in a text file still trip it (control)', () => {
+  const textDiff = [
+    'diff --git a/notes.md b/notes.md',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/notes.md',
+    '+text with ' + String.fromCharCode(92) + 'pNYT artifact inside',
+  ].join('\n');
+  const r = evaluate(textDiff);
+  assert.strictEqual(r.isGreen, false);
+  assert.match(r.hygieneIssues.join(' '), /shell escaping artifacts/);
+});
+
+check('parse: a binary file record carries no added lines', () => {
+  const [f] = parseDiff(binaryDiff);
+  assert.strictEqual(f.binary, true);
+  assert.strictEqual(f.addedLines.length, 0);
+  assert.strictEqual(f.hunks.length, 0);
+});

@@ -117,8 +117,14 @@ function evaluate(diffText, options = {}) {
   // Files exempt from scanning (lockfiles, vendored code, config-ignored) are
   // excluded from hygiene/marker text too: a 500KB minified vendor bundle
   // must not trip the control-character check.
+  // A binary file is skipped for the same reason a minified bundle is: its
+  // "lines" are compressed bytes, so every text rule reads noise. This is not
+  // config - git already told the parser the file is binary.
+  const binaryPaths = new Set(files.filter((f) => f.binary).map((f) => f.path));
   const isSkippedFile = (p) =>
-    GENERATED_FILE.test(p) || (config.ignorePaths || []).some((rx) => rx && rx.test(p));
+    binaryPaths.has(p) ||
+    GENERATED_FILE.test(p) ||
+    (config.ignorePaths || []).some((rx) => rx && rx.test(p));
   // Inline-ignored lines are excluded from hygiene/marker scanning as well:
   // the comment means "do not scan this line", not merely "no shields".
   const addedTextJoined = files
