@@ -4,6 +4,19 @@ All notable changes to SlopGate. Versions follow the tag names; the floating
 `v1` tag does not exist, so a consumer pins an exact version and must move it
 deliberately.
 
+## v1.10.9
+
+### Fixed
+
+- **A binary file's diff body reached the hygiene pass.** Measured 2026-12-06
+  (wolfe PR #19): a committed PDF fixture red with `Found shell escaping
+  artifacts: \pNYT ...` - compressed bytes inside a `GIT binary patch`, matched
+  by `\\[a-zA-Z_0-9]+`. git declares the file binary in the header; the parser
+  now records that and skips the body, and the engine treats a binary file like
+  a generated one (counted in metrics, never scanned). Not config: git says
+  binary, the gate believes it. Both directions pinned: a binary body no longer
+  trips hygiene, and the same bytes in a `.md` file still do.
+
 ## v1.10.8
 
 ### Fixed
