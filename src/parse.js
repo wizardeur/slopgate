@@ -7,6 +7,11 @@ function parseDiff(diffText) {
   let current = null;
   let hunk = null;
   let newLine = 0;
+  // A binary file's diff body is compressed bytes, not source. git says so in
+  // the header; the body must not reach any text rule, or a PNG in a fixture
+  // reads as "shell escaping artifacts" and a legitimate fixture reds the gate
+  // (wolfe PR #19, measured 2026-12-06).
+  let binary = false;
 
   for (const line of diffText.split('\n')) {
     if (line.startsWith('diff --git')) {
@@ -16,12 +21,21 @@ function parseDiff(diffText) {
         addedLines: [], // added code, leading '+' stripped (back-compat)
         removedLines: [], // removed code, leading '-' stripped (back-compat)
         hunks: [], // { newStart, added: [{ code, line }], hunkText, addedText }
+        binary: false, // git declared this file binary
       };
       files.push(current);
       hunk = null;
+      binary = false;
       continue;
     }
     if (!current) continue;
+
+    if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
+      current.binary = true;
+      binary = true;
+      continue;
+    }
+    if (binary) continue;
 
     if (line.startsWith('@@')) {
       const m = line.match(/^@@\s*-\d+(?:,\d+)?\s*\+(\d+)/);
