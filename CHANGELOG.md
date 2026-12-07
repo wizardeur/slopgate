@@ -4,6 +4,17 @@ All notable changes to SlopGate. Versions follow the tag names; the floating
 `v1` tag does not exist, so a consumer pins an exact version and must move it
 deliberately.
 
+## v1.10.10
+
+### Fixed
+
+- **`ignorePaths` did not reach the per-file hygiene pass.** Measured 2026-12-06
+  (wolfe PR #19): `.slopgate.json` named a PDF fixture and the gate still
+  reported `Found shell escaping artifacts` inside it. The per-file hygiene
+  loop predates `isSkippedFile`, so an ignore entry changed the shields and left
+  the hygiene pass reading the same bytes. It now skips binary, generated and
+  config-ignored files through the one predicate that already decides both.
+
 ## v1.10.9
 
 ### Fixed
