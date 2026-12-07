@@ -142,6 +142,12 @@ function evaluate(diffText, options = {}) {
   // a fact a reader can act on, and "control characters" alone is a puzzle.
   const hygieneIssues = [];
   for (const f of files) {
+    // A skipped file (binary, generated, config-ignored) is skipped HERE too:
+    // the loop predates isSkippedFile and scanned every file, so an ignore
+    // entry changed the shields and left the hygiene pass reading the same
+    // bytes (measured on wolfe PR #19: .slopgate.json named a PDF, the gate
+    // still reported escapes in it).
+    if (isSkippedFile(f.path)) continue;
     for (const issue of checkHygiene(f.addedLines.join('\n'))) {
       hygieneIssues.push(f.path ? `${issue} in ${f.path}` : issue);
     }
