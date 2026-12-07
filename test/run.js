@@ -2089,3 +2089,28 @@ check('parse: a binary file record carries no added lines', () => {
   assert.strictEqual(f.addedLines.length, 0);
   assert.strictEqual(f.hunks.length, 0);
 });
+
+// ---- ignorePaths reaches the per-file hygiene pass -----------------------
+// Measured 2026-12-06 (wolfe PR #19): .slopgate.json named a PDF fixture and
+// the gate still reported escapes inside it. The hygiene loop predates
+// isSkippedFile and scanned every file, so an ignore entry changed the shields
+// and left the hygiene pass reading the same bytes.
+const ignoreDiff = [
+  'diff --git a/fixtures/notes.txt b/fixtures/notes.txt',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/fixtures/notes.txt',
+  '+text with ' + String.fromCharCode(92) + 'pNYT artifact inside',
+].join('\n');
+
+check('config: an ignored file is skipped by the hygiene pass too', () => {
+  const r = evaluate(ignoreDiff, {
+    config: { ...require('../src/config').DEFAULTS, ignorePaths: [globToRegex('fixtures/*.txt')] },
+  });
+  assert.deepStrictEqual(r.hygieneIssues, []);
+});
+
+check('config: without the ignore entry the same file still trips it (control)', () => {
+  const r = evaluate(ignoreDiff);
+  assert.match(r.hygieneIssues.join(' '), /shell escaping artifacts/);
+});
