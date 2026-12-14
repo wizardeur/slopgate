@@ -81,6 +81,13 @@ function parseDiff(diffText) {
 function isTestFile(filePath) {
   // Segment-boundary matching: a bare /test|spec/ substring would exempt
   // src/latest.js, attestation.ts, contest.py etc. from security shields.
+  //
+  // A DOCUMENT is not an executable test. Prose whose path happens to carry a
+  // `test` segment - rules/per-persona/test-failures.md, docs/testing.md -
+  // has no assertions to delete, so counting its trimmed lines as test
+  // deletions blocks every documentation trim (measured: dsh-nerve PR #981,
+  // 30 deleted lines of prose refused as "mass test deletions").
+  if (/\.(md|mdx|markdown|rst|txt|adoc)$/i.test(filePath)) return false;
   return (
     /(?:^|[/_.-])(?:tests?|__tests__|specs?|e2e|benchmarks?)(?:[/_.-]|$)/i.test(filePath) ||
     /[._-]test\.go$/i.test(filePath) ||
