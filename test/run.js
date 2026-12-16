@@ -2114,3 +2114,27 @@ check('config: without the ignore entry the same file still trips it (control)',
   const r = evaluate(ignoreDiff);
   assert.match(r.hygieneIssues.join(' '), /shell escaping artifacts/);
 });
+
+// ---- isTestFile: a document is not an executable test (card dsh-nerve 4353b041)
+const { isTestFile } = require('../src/parse');
+
+check('isTestFile: markdown prose is not a test file', () => {
+  // Measured on dsh-nerve PR #981: trimming 30 lines of prose from
+  // rules/per-persona/test-failures.md was refused as "mass test deletions".
+  assert.strictEqual(isTestFile('packages/nerve/dsh-persona/rules/per-persona/test-failures.md'), false);
+  assert.strictEqual(isTestFile('packages/nerve/dsh-persona/rules/per-persona/test-both-directions.md'), false);
+  assert.strictEqual(isTestFile('docs/testing.md'), false);
+});
+
+check('isTestFile: executable tests are still test files (control)', () => {
+  assert.strictEqual(isTestFile('src/foo.spec.ts'), true);
+  assert.strictEqual(isTestFile('src/foo.test.ts'), true);
+  assert.strictEqual(isTestFile('tests/unit/thing.ts'), true);
+  assert.strictEqual(isTestFile('main_test.go'), true);
+});
+
+check('isTestFile: the segment-boundary guard still holds', () => {
+  assert.strictEqual(isTestFile('src/latest.js'), false);
+  assert.strictEqual(isTestFile('src/attestation.ts'), false);
+  assert.strictEqual(isTestFile('contest.py'), false);
+});
