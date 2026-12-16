@@ -4,6 +4,22 @@ All notable changes to SlopGate. Versions follow the tag names; the floating
 `v1` tag does not exist, so a consumer pins an exact version and must move it
 deliberately.
 
+## v1.10.11
+
+### Fixed
+
+- **A markdown document counted as an executable test.** Measured 2026-12-14
+  (dsh-nerve PR #981, card 4353b041): trimming 30 lines of prose from
+  `rules/per-persona/test-failures.md` was refused with `Mass test deletions
+  detected (30 deleted test lines, 0 replacements)`. `isTestFile` matched a
+  `test` path segment regardless of extension, so a documentation file was
+  counted as a test file. Documents (`.md`, `.mdx`, `.markdown`, `.rst`,
+  `.txt`, `.adoc`) are now excluded before the segment match. Executable paths
+  are unchanged: `.spec.ts`, `.test.ts`, `tests/`, `main_test.go` still count,
+  and the segment-boundary guard that keeps `src/latest.js` and `contest.py`
+  out of the shield exemption still holds. Both directions pinned in
+  `test/run.js`.
+
 ## v1.10.10
 
 ### Fixed
